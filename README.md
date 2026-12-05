@@ -22,7 +22,7 @@ MikuMikuDance (MMD) で **`x64\d3d9.dll` を使う複数プラグインを、`x6
 1. Releases から `mmd-plugin-loader-v1.0.0.zip` をダウンロードして解凍します。
 2. 解凍した中身を、`MikuMikuDance.exe` があるフォルダへコピーします。
 3. `x64\plugins\` フォルダの中に、使いたい対応プラグイン（例: `mmd-turbo.dll`、`mmd-frame-drop.dll`）を入れます。
-4. いつも通り `MikuMikuDance.exe` を起動します。
+4. いつも通り `MikuMikuDance.exe` を起動します。上部メニューバーに **`ﾌﾟﾗｸﾞｲﾝ(G)`** が追加され、「プラグイン一覧…」「プラグイン再読み込み」「プラグインフォルダを開く」が使えるようになります。
 
 ### 導入後のフォルダ構成イメージ
 

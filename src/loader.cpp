@@ -7,12 +7,14 @@
 #include <cwctype>
 #include <filesystem>
 #include <mutex>
+#include <new>
 #include <string>
 #include <unordered_map>
 #include <unordered_set>
 #include <vector>
 
 #include "mmd_d3d9_plugin.h"
+#include "loader_menu.h"
 
 namespace {
 
@@ -21,6 +23,9 @@ namespace fs = std::filesystem;
 HMODULE g_selfModule = nullptr;
 HMODULE g_headModule = nullptr;
 std::once_flag g_initOnce;
+std::mutex g_stateMutex;
+mmd_loader::LoaderSnapshot g_snapshot;
+std::unordered_set<std::wstring> g_loadedFiles;
 
 struct LoaderConfig {
     bool enable = true;
@@ -213,21 +218,32 @@ void initLoader() {
     HMODULE backend = resolveBackend(cfg, selfPath, backendPath);
     g_headModule = backend;
 
+    fs::path pluginsDir(cfg.pluginsDir);
+    if (!pluginsDir.is_absolute())
+        pluginsDir = selfDir / pluginsDir;
+
+    mmd_loader::LoaderSnapshot snap;
+    snap.pluginsDir = pluginsDir.wstring();
+    snap.backendName = backendPath.empty() ? L"(none)" : backendPath.filename().wstring();
+    snap.enabled = cfg.enable;
+    snap.chainSummary = "loader -> backend";
+
     if (cfg.log) {
         writeLogLine(true, "=== mmd-plugin-loader init (ABI v1) ===");
         writeLogLine(true, "backend: " + (backendPath.empty() ? std::string("(none)") : wideToUtf8(backendPath.wstring())));
     }
 
-    if (!cfg.enable || !backend)
+    if (!cfg.enable || !backend) {
+        std::lock_guard<std::mutex> lk(g_stateMutex);
+        g_snapshot = std::move(snap);
         return;
-
-    fs::path pluginsDir(cfg.pluginsDir);
-    if (!pluginsDir.is_absolute())
-        pluginsDir = selfDir / pluginsDir;
+    }
 
     std::error_code ec;
     if (!fs::exists(pluginsDir, ec) || !fs::is_directory(pluginsDir, ec) || ec) {
         writeLogLine(cfg.log, "pluginsDir not found (passthrough): " + wideToUtf8(pluginsDir.wstring()));
+        std::lock_guard<std::mutex> lk(g_stateMutex);
+        g_snapshot = std::move(snap);
         return;
     }
 
@@ -245,6 +261,7 @@ void initLoader() {
         std::wstring lowerFile = toLowerW(p.filename().wstring());
         if (cfg.disabled.count(lowerFile)) {
             writeLogLine(cfg.log, "disabled: " + wideToUtf8(p.filename().wstring()));
+            snap.plugins.push_back({p.filename().wstring(), wideToUtf8(p.filename().wstring()), "Disabled", 0, false});
             continue;
         }
         dllPaths.push_back(p);
@@ -259,15 +276,18 @@ void initLoader() {
     std::string tailName;
 
     for (const auto &p : dllPaths) {
+        std::wstring fileName = p.filename().wstring();
+        std::wstring lowerFile = toLowerW(fileName);
         HMODULE mod = LoadLibraryW(p.c_str());
         if (!mod || mod == g_selfModule) {
             writeLogLine(cfg.log, "[warn] LoadLibraryW failed: " + wideToUtf8(p.wstring()));
+            snap.plugins.push_back({fileName, wideToUtf8(fileName), "Failed", 0, false});
             continue;
         }
+        g_loadedFiles.insert(lowerFile);
 
-        std::wstring lowerFile = toLowerW(p.filename().wstring());
         int32_t priority = 500;
-        std::string displayName = wideToUtf8(p.filename().wstring());
+        std::string displayName = wideToUtf8(fileName);
 
         auto queryFn = reinterpret_cast<PFN_MmdD3D9Plugin_Query>(
             reinterpret_cast<void *>(GetProcAddress(mod, "MmdD3D9Plugin_Query")));
@@ -301,16 +321,20 @@ void initLoader() {
 
         if (createFn && setNextFn) {
             chain.push_back(ChainEntry{mod, setNextFn, priority, lowerFile, displayName});
+            snap.plugins.push_back({fileName, displayName, "D3D9", priority, true});
         } else if (createFn) {
             if (!tailNonChainable) {
                 tailNonChainable = mod;
                 tailName = displayName;
                 writeLogLine(cfg.log, "tail (non-chainable D3D9): " + displayName);
+                snap.plugins.push_back({fileName, displayName, "D3D9(tail)", priority, true});
             } else {
                 writeLogLine(cfg.log, "[warn] skipped extra non-chainable D3D9 plugin: " + displayName);
+                snap.plugins.push_back({fileName, displayName, "Skipped(extra D3D9)", priority, false});
             }
         } else {
             writeLogLine(cfg.log, "utility plugin loaded: " + displayName);
+            snap.plugins.push_back({fileName, displayName, "Utility", priority, true});
         }
     }
 
@@ -328,17 +352,200 @@ void initLoader() {
     }
     g_headModule = next;
 
-    if (cfg.log) {
-        std::string summary = "chain: loader";
-        for (const auto &e : chain)
-            summary += " -> " + e.displayName + " (prio=" + std::to_string(e.priority) + ")";
-        if (tailNonChainable)
-            summary += " -> " + tailName + " (tail)";
-        else
-            summary += " -> backend";
-        writeLogLine(true, summary);
-    }
+    std::string summary = "loader";
+    for (const auto &e : chain)
+        summary += " -> " + e.displayName + " (" + std::to_string(e.priority) + ")";
+    if (tailNonChainable)
+        summary += " -> " + tailName + " (tail)";
+    else
+        summary += " -> backend";
+    snap.chainSummary = summary;
+
+    if (cfg.log)
+        writeLogLine(true, "chain: " + summary);
+
+    std::lock_guard<std::mutex> lk(g_stateMutex);
+    g_snapshot = std::move(snap);
 }
+
+mmd_loader::LoaderSnapshot getSnapshotCopy() {
+    std::lock_guard<std::mutex> lk(g_stateMutex);
+    return g_snapshot;
+}
+
+std::wstring reloadPluginsScan() {
+    const LoaderConfig cfg = loadConfig();
+    const fs::path selfPath = g_selfModule ? getModulePath(g_selfModule) : fs::path{};
+    fs::path pluginsDir(cfg.pluginsDir);
+    if (!pluginsDir.is_absolute())
+        pluginsDir = selfPath.parent_path() / pluginsDir;
+
+    std::error_code ec;
+    if (!fs::exists(pluginsDir, ec) || !fs::is_directory(pluginsDir, ec) || ec) {
+        return L"プラグインフォルダが見つかりません:\n" + pluginsDir.wstring();
+    }
+
+    std::vector<std::wstring> newlyLoadedUtils;
+    std::vector<std::wstring> pendingRestartD3D9;
+    std::vector<std::wstring> pendingRemovedOrDisabled;
+    std::unordered_set<std::wstring> currentActiveOnDisk;
+
+    for (const auto &entry : fs::directory_iterator(pluginsDir, ec)) {
+        if (ec)
+            break;
+        if (!entry.is_regular_file(ec) || ec)
+            continue;
+        fs::path p = entry.path();
+        if (toLowerW(p.extension().wstring()) != L".dll")
+            continue;
+        if (isSameFile(p, selfPath))
+            continue;
+        std::wstring fileName = p.filename().wstring();
+        std::wstring lowerFile = toLowerW(fileName);
+        if (cfg.disabled.count(lowerFile))
+            continue;
+        currentActiveOnDisk.insert(lowerFile);
+
+        if (g_loadedFiles.count(lowerFile))
+            continue;
+
+        // Probe exports before keeping loaded; D3D9 chain changes require MMD restart for safety.
+        HMODULE probe = LoadLibraryExW(p.c_str(), nullptr, DONT_RESOLVE_DLL_REFERENCES);
+        bool isD3D9 = probe && GetProcAddress(probe, "Direct3DCreate9") != nullptr;
+        if (probe)
+            FreeLibrary(probe);
+
+        if (isD3D9) {
+            pendingRestartD3D9.push_back(fileName);
+        } else {
+            HMODULE mod = LoadLibraryW(p.c_str());
+            if (mod && mod != g_selfModule) {
+                g_loadedFiles.insert(lowerFile);
+                auto onLoadFn = reinterpret_cast<PFN_MmdD3D9Plugin_OnLoad>(
+                    reinterpret_cast<void *>(GetProcAddress(mod, "MmdD3D9Plugin_OnLoad")));
+                if (onLoadFn)
+                    onLoadFn(g_selfModule);
+                newlyLoadedUtils.push_back(fileName);
+                std::lock_guard<std::mutex> lk(g_stateMutex);
+                g_snapshot.plugins.push_back({fileName, wideToUtf8(fileName), "Utility", 500, true});
+            }
+        }
+    }
+
+    for (const auto &loaded : g_loadedFiles) {
+        if (!currentActiveOnDisk.count(loaded))
+            pendingRemovedOrDisabled.push_back(loaded);
+    }
+
+    std::wstring msg = L"プラグインフォルダと MMD_Plugins.ini を再スキャンしました。\n";
+    if (!newlyLoadedUtils.empty()) {
+        msg += L"\n【即時ロードしたユーティリティプラグイン】\n";
+        for (const auto &f : newlyLoadedUtils)
+            msg += L"  ・" + f + L"\n";
+    }
+    if (!pendingRestartD3D9.empty()) {
+        msg += L"\n【新規検出（次回 MMD 再起動時に有効化）】\n";
+        for (const auto &f : pendingRestartD3D9)
+            msg += L"  ・" + f + L"\n";
+    }
+    if (!pendingRemovedOrDisabled.empty()) {
+        msg += L"\n【削除または無効化（次回 MMD 再起動時に反映）】\n";
+        for (const auto &f : pendingRemovedOrDisabled)
+            msg += L"  ・" + f + L"\n";
+    }
+    if (newlyLoadedUtils.empty() && pendingRestartD3D9.empty() && pendingRemovedOrDisabled.empty()) {
+        msg += L"\n変更はありませんでした（現在の構成が最新です）。";
+    }
+    return msg;
+}
+
+// Thin IDirect3D9 wrapper used only to observe CreateDevice's HWND and attach the top-bar menu.
+// Returns the inner IDirect3DDevice9* unwrapped so per-frame rendering overhead stays zero.
+class LoaderFactory final : public IDirect3D9 {
+    IDirect3D9 *inner_ = nullptr;
+    std::atomic<ULONG> refs_{1};
+
+  public:
+    explicit LoaderFactory(IDirect3D9 *inner) : inner_(inner) {}
+    ~LoaderFactory() {
+        if (inner_)
+            inner_->Release();
+    }
+
+    HRESULT STDMETHODCALLTYPE QueryInterface(REFIID riid, void **ppvObj) override {
+        if (!ppvObj)
+            return E_POINTER;
+        if (IsEqualIID(riid, IID_IUnknown) || IsEqualIID(riid, IID_IDirect3D9)) {
+            *ppvObj = this;
+            AddRef();
+            return S_OK;
+        }
+        return inner_->QueryInterface(riid, ppvObj);
+    }
+    ULONG STDMETHODCALLTYPE AddRef() override { return ++refs_; }
+    ULONG STDMETHODCALLTYPE Release() override {
+        ULONG n = --refs_;
+        if (!n)
+            delete this;
+        return n;
+    }
+
+    HRESULT STDMETHODCALLTYPE RegisterSoftwareDevice(void *pInitializeFunction) override {
+        return inner_->RegisterSoftwareDevice(pInitializeFunction);
+    }
+    UINT STDMETHODCALLTYPE GetAdapterCount() override { return inner_->GetAdapterCount(); }
+    HRESULT STDMETHODCALLTYPE GetAdapterIdentifier(UINT Adapter, DWORD Flags, D3DADAPTER_IDENTIFIER9 *pId) override {
+        return inner_->GetAdapterIdentifier(Adapter, Flags, pId);
+    }
+    UINT STDMETHODCALLTYPE GetAdapterModeCount(UINT Adapter, D3DFORMAT Format) override {
+        return inner_->GetAdapterModeCount(Adapter, Format);
+    }
+    HRESULT STDMETHODCALLTYPE EnumAdapterModes(UINT Adapter, D3DFORMAT Format, UINT Mode, D3DDISPLAYMODE *pMode) override {
+        return inner_->EnumAdapterModes(Adapter, Format, Mode, pMode);
+    }
+    HRESULT STDMETHODCALLTYPE GetAdapterDisplayMode(UINT Adapter, D3DDISPLAYMODE *pMode) override {
+        return inner_->GetAdapterDisplayMode(Adapter, pMode);
+    }
+    HRESULT STDMETHODCALLTYPE CheckDeviceType(UINT Adapter, D3DDEVTYPE DevType, D3DFORMAT AdapterFormat,
+                                              D3DFORMAT BackBufferFormat, WINBOOL bWindowed) override {
+        return inner_->CheckDeviceType(Adapter, DevType, AdapterFormat, BackBufferFormat, bWindowed);
+    }
+    HRESULT STDMETHODCALLTYPE CheckDeviceFormat(UINT Adapter, D3DDEVTYPE DeviceType, D3DFORMAT AdapterFormat,
+                                                DWORD Usage, D3DRESOURCETYPE RType, D3DFORMAT CheckFormat) override {
+        return inner_->CheckDeviceFormat(Adapter, DeviceType, AdapterFormat, Usage, RType, CheckFormat);
+    }
+    HRESULT STDMETHODCALLTYPE CheckDeviceMultiSampleType(UINT Adapter, D3DDEVTYPE DeviceType, D3DFORMAT SurfaceFormat,
+                                                         WINBOOL Windowed, D3DMULTISAMPLE_TYPE MultiSampleType,
+                                                         DWORD *pQualityLevels) override {
+        return inner_->CheckDeviceMultiSampleType(Adapter, DeviceType, SurfaceFormat, Windowed, MultiSampleType,
+                                                  pQualityLevels);
+    }
+    HRESULT STDMETHODCALLTYPE CheckDepthStencilMatch(UINT Adapter, D3DDEVTYPE DeviceType, D3DFORMAT AdapterFormat,
+                                                     D3DFORMAT RenderTargetFormat, D3DFORMAT DepthStencilFormat) override {
+        return inner_->CheckDepthStencilMatch(Adapter, DeviceType, AdapterFormat, RenderTargetFormat,
+                                              DepthStencilFormat);
+    }
+    HRESULT STDMETHODCALLTYPE CheckDeviceFormatConversion(UINT Adapter, D3DDEVTYPE DeviceType, D3DFORMAT SourceFormat,
+                                                          D3DFORMAT TargetFormat) override {
+        return inner_->CheckDeviceFormatConversion(Adapter, DeviceType, SourceFormat, TargetFormat);
+    }
+    HRESULT STDMETHODCALLTYPE GetDeviceCaps(UINT Adapter, D3DDEVTYPE DeviceType, D3DCAPS9 *pCaps) override {
+        return inner_->GetDeviceCaps(Adapter, DeviceType, pCaps);
+    }
+    HMONITOR STDMETHODCALLTYPE GetAdapterMonitor(UINT Adapter) override { return inner_->GetAdapterMonitor(Adapter); }
+    HRESULT STDMETHODCALLTYPE CreateDevice(UINT Adapter, D3DDEVTYPE DeviceType, HWND hFocusWindow, DWORD BehaviorFlags,
+                                           D3DPRESENT_PARAMETERS *pPresentationParameters,
+                                           IDirect3DDevice9 **ppReturnedDeviceInterface) override {
+        HRESULT hr = inner_->CreateDevice(Adapter, DeviceType, hFocusWindow, BehaviorFlags, pPresentationParameters,
+                                          ppReturnedDeviceInterface);
+        if (SUCCEEDED(hr)) {
+            HWND target = hFocusWindow ? hFocusWindow
+                                       : (pPresentationParameters ? pPresentationParameters->hDeviceWindow : nullptr);
+            mmd_loader::LoaderMenu::instance().attach(target, &getSnapshotCopy, &reloadPluginsScan);
+        }
+        return hr;
+    }
+};
 
 HMODULE getHeadModule() {
     std::call_once(g_initOnce, initLoader);
@@ -361,6 +568,21 @@ LOADER_EXPORT uint32_t WINAPI MmdD3D9Loader_GetVersion() {
     return MMD_D3D9_PLUGIN_ABI_VERSION;
 }
 
+LOADER_EXPORT IDirect3D9 *WINAPI Direct3DCreate9(UINT SDKVersion) {
+    using Fn = IDirect3D9 *(WINAPI *)(UINT);
+    HMODULE mod = getHeadModule();
+    static Fn fn = mod ? reinterpret_cast<Fn>(reinterpret_cast<void *>(GetProcAddress(mod, "Direct3DCreate9")))
+                       : nullptr;
+    IDirect3D9 *raw = fn ? fn(SDKVersion) : nullptr;
+    if (!raw)
+        return nullptr;
+    // Wrap only inside MikuMikuDance to attach the top-bar menu without affecting unit-test mocks.
+    if (!GetProcAddress(GetModuleHandleW(nullptr), "ExpGetEnglishMode"))
+        return raw;
+    auto *wrapped = new (std::nothrow) LoaderFactory(raw);
+    return wrapped ? wrapped : raw;
+}
+
 #define FORWARD_RET(retType, name, params, args, fallback)                                                     \
     LOADER_EXPORT retType WINAPI name params {                                                                 \
         using Fn = retType(WINAPI *) params;                                                                   \
@@ -380,7 +602,6 @@ LOADER_EXPORT uint32_t WINAPI MmdD3D9Loader_GetVersion() {
             fn args;                                                                                           \
     }
 
-FORWARD_RET(IDirect3D9 *, Direct3DCreate9, (UINT SDKVersion), (SDKVersion), nullptr)
 FORWARD_RET(HRESULT, Direct3DCreate9Ex, (UINT SDKVersion, IDirect3D9Ex **ppD3D), (SDKVersion, ppD3D),
             D3DERR_NOTAVAILABLE)
 FORWARD_RET(int, D3DPERF_BeginEvent, (D3DCOLOR col, LPCWSTR wszName), (col, wszName), -1)

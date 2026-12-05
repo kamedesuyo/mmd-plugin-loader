@@ -11,7 +11,7 @@ try {
     New-Item -ItemType Directory -Force 'x64' | Out-Null
 
     Write-Host "[build] Compiling x64\d3d9.dll ..."
-    & $compiler -std=c++17 -O2 -Wall -Wextra -static -shared -s -Iinclude src/loader.cpp -o x64/d3d9.dll
+    & $compiler -std=c++17 -O2 -Wall -Wextra -static -shared -s -Iinclude -Isrc src/loader.cpp -o x64/d3d9.dll -ldxguid -luuid -lcomctl32 -lshell32
     if ($LASTEXITCODE) { throw 'Failed to build x64\d3d9.dll' }
     Write-Host "[build] Built x64\d3d9.dll"
 

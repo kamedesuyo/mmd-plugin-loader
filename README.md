@@ -48,10 +48,14 @@ MikuMikuDance_v932x64/
   - `PluginsDir=plugins` : プラグインフォルダ名
   - `BackendD3D9=` : DXVK などの別 `d3d9.dll` を最後に繋ぎたい場合に指定（空欄で Windows 標準 `System32\d3d9.dll`）
   - `Log=0` : `1` にすると読み込んだプラグインと接続順を `MMD_Plugins.log` に出力
+  - `SafeShutdown=1` : MMD 終了時の D3D9 ドライバデッドロック（プロセス残り）を防止します（既定 ON 推奨）
 - `[Disabled]`
   - `mmd-frame-drop.dll=1` のように書くと、ファイルを消さずに一時無効化できます
 - `[Priority]`
   - `プラグイン名.dll=数値` で読み込み順（小さいほど外側＝MME 側）を上書きできます
+
+### すでに DXVK などの `x64\d3d9.dll` を使っている場合
+既存の `x64\d3d9.dll` を `x64\d3d9_dxvk.dll` のようにリネームし、本ローダーの `x64\d3d9.dll` を配置したうえで `MMD_Plugins.ini` に `BackendD3D9=d3d9_dxvk.dll` と書くと、DXVK と各種プラグインをそのまま併用できます。
 
 ## アンインストール方法
 

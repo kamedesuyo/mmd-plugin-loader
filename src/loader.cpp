@@ -26,10 +26,12 @@ std::once_flag g_initOnce;
 std::mutex g_stateMutex;
 mmd_loader::LoaderSnapshot g_snapshot;
 std::unordered_set<std::wstring> g_loadedFiles;
+std::atomic<bool> g_safeShutdown{true};
 
 struct LoaderConfig {
     bool enable = true;
     bool log = false;
+    bool safeShutdown = true;
     std::wstring pluginsDir = L"plugins";
     std::wstring backendD3D9;
     std::unordered_set<std::wstring> disabled;
@@ -126,6 +128,7 @@ LoaderConfig loadConfig() {
     const std::wstring pathStr = iniPath.wstring();
     cfg.enable = GetPrivateProfileIntW(L"General", L"Enable", 1, pathStr.c_str()) != 0;
     cfg.log = GetPrivateProfileIntW(L"General", L"Log", 0, pathStr.c_str()) != 0;
+    cfg.safeShutdown = GetPrivateProfileIntW(L"General", L"SafeShutdown", 1, pathStr.c_str()) != 0;
 
     wchar_t strBuf[1024] = {};
     GetPrivateProfileStringW(L"General", L"PluginsDir", L"plugins", strBuf, 1024, pathStr.c_str());
@@ -211,6 +214,7 @@ struct ChainEntry {
 
 void initLoader() {
     const LoaderConfig cfg = loadConfig();
+    g_safeShutdown.store(cfg.safeShutdown, std::memory_order_release);
     const fs::path selfPath = g_selfModule ? getModulePath(g_selfModule) : fs::path{};
     const fs::path selfDir = selfPath.parent_path();
 
@@ -546,6 +550,12 @@ class LoaderFactory final : public IDirect3D9 {
         HRESULT hr = inner_->CreateDevice(Adapter, DeviceType, hFocusWindow, BehaviorFlags, pPresentationParameters,
                                           ppReturnedDeviceInterface);
         if (SUCCEEDED(hr)) {
+            if (g_safeShutdown.load(std::memory_order_acquire) && ppReturnedDeviceInterface &&
+                *ppReturnedDeviceInterface) {
+                // Keep one ref so delayed DllMain releases (e.g. MMDModern on standard NVIDIA D3D9)
+                // cannot trigger DestroyDevice after driver worker threads have exited during ExitProcess.
+                (*ppReturnedDeviceInterface)->AddRef();
+            }
             HWND target = hFocusWindow ? hFocusWindow
                                        : (pPresentationParameters ? pPresentationParameters->hDeviceWindow : nullptr);
             mmd_loader::LoaderMenu::instance().attach(target, &getSnapshotCopy, &reloadPluginsScan);

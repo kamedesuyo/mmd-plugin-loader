@@ -467,8 +467,15 @@ class LoaderFactory final : public IDirect3D9 {
 
   public:
     explicit LoaderFactory(IDirect3D9 *inner) : inner_(inner) {}
+    static bool isProcessShuttingDown() {
+        using Fn = BOOLEAN (WINAPI *)();
+        static Fn fn = reinterpret_cast<Fn>(reinterpret_cast<void *>(
+            GetProcAddress(GetModuleHandleW(L"ntdll.dll"), "RtlDllShutdownInProgress")));
+        return fn && fn() != 0;
+    }
+
     ~LoaderFactory() {
-        if (inner_)
+        if (!isProcessShuttingDown() && inner_)
             inner_->Release();
     }
 
